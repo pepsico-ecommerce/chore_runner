@@ -227,17 +227,60 @@ The meat of your chore will reside in the `run/1` callback. When you run a chore
 
 ## Chore Reporting
 `use ChoreRunner.Chore` imports the following functions for use in the `run/1` callback:
-- `log(message)`
+- `log(message)` / `log(message, opts)`
 
-  Logs a timestamped string
+  Logs a timestamped string. Each log entry is a map `%{message: String.t(), level: atom(), at: DateTime.t(), format: :text | :markdown}`.
+
+  `opts` supports:
+  - `level: :debug | :info | :warning | :error` (default `:info`)
+  - `format: :text | :markdown` (default `:text`)
+
+  Convenience helpers are also imported: `log_debug/1`, `log_warning/1`, `log_error/1`.
+
 - `set_counter(counter_key, counter_value)`
 
   Sets the specified counter to the provided value
+
 - `inc_counter(counter_key, value_to_increment_by)`
 
   Increments the specified counter by the provided value. If the value does not exist, the value defaults to 0, then is incremented.
 
-These functions work in both the main chore process, and certain spawned processes such as via `Task.async_stream` for parellelization. Attempting to call these functions outside of those conditions will result in an exception.
+- `set_progress(done, total)`
+
+  Reports progress. Stored as `chore.progress = %{done: non_neg_integer(), total: pos_integer()}` and broadcast via PubSub so live dashboards can display a progress indicator.
+
+These functions work in both the main chore process, and certain spawned processes such as via `Task.async_stream` for parallelization. Attempting to call these functions outside of those conditions will result in an exception.
+
+### Run status and error capture
+
+Every `%ChoreRunner.Chore{}` has a `status` field (`pending | running | finished | failed | stopped`) and an `error` field (`nil` or `%{reason: term(), stacktrace: list() | nil}`).
+
+The `result_handler` function (if configured) is called **exactly once** on every terminal transition:
+- `:finished` — the `run/1` callback returned normally
+- `:failed` — `report_failed/1` was called explicitly, or the chore task crashed
+- `:stopped` — `ChoreRunner.stop_chore/1` was called
+
+For crashes, `chore.error.reason` is the exception struct and `chore.error.stacktrace` is the erlang stacktrace. For explicit failures, `chore.error.reason` is whatever string was passed to `report_failed/1`.
+
+### Bounded log buffer
+
+The reporter keeps at most `max_logs` log entries (default 2000), dropping the oldest when the limit is exceeded. The number of dropped entries is tracked in `chore.dropped_logs`.
+
+Configure the limit per application:
+
+```elixir
+{ChoreRunner, pubsub: MyApp.PubSub, max_logs: 500}
+```
+
+### Logger forwarding
+
+Enable forwarding of every chore log call to `Logger` for integration with your existing log aggregation:
+
+```elixir
+{ChoreRunner, pubsub: MyApp.PubSub, forward_logs_to_logger: true}
+```
+
+Each forwarded message includes `chore_id:` and `chore:` metadata.
 
 ## File Downloads
 `use ChoreRunner.Chore` also imports the function `create_download(filename, opts)`.
@@ -266,10 +309,10 @@ You can then configure the global `storage_service` in your application config.
 The following telemetry events are sent from the `ChoreRunner.Reporter`
 - `[:chore_runner, :reporter, :chore_failed]`
   - Emitted when chore has failed.
-  - Sends `%{state: chore_state, error_reason: reason}`.
+  - Sends `%{state: chore_state, error_reason: reason, status: :failed}`.
 - `[:chore_runner, :reporter, :chore_finished]`
   - Emitted when chore has finished.
-  - Sends `%Chore{result: nil}` where the result is set to nil to avoid sending large results through telemetry.
+  - Sends `%{chore: %Chore{result: nil}, status: :finished}` where the result is set to nil to avoid sending large results through telemetry.
 - `[:chore_runner, :reporter, :init]`
   - Emitted when the reporter is started.
   - Sends `%{chore: chore, opts: init_opts}`.
@@ -278,12 +321,15 @@ The following telemetry events are sent from the `ChoreRunner.Reporter`
   - Sends `%{state: chore_state}`.
 - `[:chore_runner, :reporter, :start_chore]`
   - Emitted when a chore is started.
-  - Sends `%{state: chore_state}`.
+  - Sends `%{state: chore_state, status: :running}`.
 - `[:chore_runner, :reporter, :stop_chore]`
   - Emitted when a chore is stopped.
-  - Sends `%{status: status, state: chore_state}` where state is `:ok | :error`.
+  - Sends `%{status: :stopped, state: chore_state}`.
 - `[:chore_runner, :reporter, :update_counter]`
   - Emitted when counter is updated.
+  - Sends `%{state: chore_state}`.
+- `[:chore_runner, :reporter, :update_progress]`
+  - Emitted when `set_progress/2` is called.
   - Sends `%{state: chore_state}`.
 
 ## Contribution
