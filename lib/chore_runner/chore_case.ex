@@ -8,7 +8,7 @@ defmodule ChoreRunner.ChoreCase do
           logs =
             ChoreRunner.Reporter.__process_dict_key__()
             |> Process.get()
-            |> GenServer.call(:logs)
+            |> GenServer.call({:logs, unquote(opts)})
 
           assert logs =~ unquote(log)
         end
