@@ -13,8 +13,8 @@ defmodule ChoreRunnerUI.Components.ChoreModalComponent do
             <button phx-click="deselect_chore"> X</button>
           </div>
           <div class="chore-modal-text-container">
-            <%= for {message, timestamp} <- @chore.logs do %>
-              <p id={"#{@chore.id}-#{timestamp}"}><%= timestamp %> <%= message %></p>
+            <%= for entry <- @chore.logs do %>
+              <p id={"#{@chore.id}-#{entry.at}"}><%= entry.at %> <%= entry.message %></p>
             <% end %>
           </div>
           <div class="chore-modal-bottom-container">

@@ -43,7 +43,6 @@ defmodule ChoreRunnerUI.DownloadsLive do
   alias Phoenix.PubSub
   alias ChoreRunner.Downloads
   alias ChoreRunner.Downloads.StorageService
-  require Logger
 
   @impl true
   def mount(params, session, socket) do

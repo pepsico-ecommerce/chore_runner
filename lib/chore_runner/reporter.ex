@@ -11,6 +11,8 @@ defmodule ChoreRunner.Reporter do
   def init({opts, chore}) do
     emit_telemetry(:init, %{chore: chore, opts: opts})
     pubsub = Keyword.get(opts, :pubsub)
+    max_logs = Keyword.get(opts, :max_logs, 2000)
+    forward_logs = Keyword.get(opts, :forward_logs_to_logger, false)
     finished_function = Keyword.get(opts, :result_handler, & &1)
 
     unless pubsub do
@@ -24,6 +26,8 @@ defmodule ChoreRunner.Reporter do
        chore: Map.put(chore, :reporter, self()),
        last_sent_chore: chore,
        pubsub: pubsub,
+       max_logs: max_logs,
+       forward_logs_to_logger: forward_logs,
        finished_function: finished_function
      }}
   end
@@ -46,8 +50,58 @@ defmodule ChoreRunner.Reporter do
     do:
       GenServer.cast(reporter || get_reporter_pid(), {:chore_failed, reason, DateTime.utc_now()})
 
-  def log(reporter \\ nil, message),
-    do: GenServer.cast(reporter || get_reporter_pid(), {:log, message, DateTime.utc_now()})
+  @doc """
+  Logs a message at the default `:info` level with `:text` format.
+  """
+  def log(message) when not is_pid(message) and not is_nil(message),
+    do: do_log(nil, message, :info, :text)
+
+  @doc """
+  Two-arity form: either `log(reporter_pid, message)` for an explicit reporter,
+  or `log(message, opts)` with `level:` and `format:` options.
+
+  Valid levels: `:debug | :info | :warning | :error` (default `:info`).
+  Valid formats: `:text | :markdown` (default `:text`).
+  """
+  def log(reporter, message) when is_pid(reporter) or is_nil(reporter),
+    do: do_log(reporter, message, :info, :text)
+
+  def log(message, opts) when is_list(opts),
+    do:
+      do_log(
+        nil,
+        message,
+        Keyword.get(opts, :level, :info),
+        Keyword.get(opts, :format, :text)
+      )
+
+  @doc """
+  Logs a message with an explicit reporter and keyword options (`level:`, `format:`).
+  """
+  def log(reporter, message, opts),
+    do:
+      do_log(
+        reporter,
+        message,
+        Keyword.get(opts, :level, :info),
+        Keyword.get(opts, :format, :text)
+      )
+
+  @doc "Logs a message at the `:debug` level."
+  def log_debug(message), do: do_log(nil, message, :debug, :text)
+
+  @doc "Logs a message at the `:warning` level."
+  def log_warning(message), do: do_log(nil, message, :warning, :text)
+
+  @doc "Logs a message at the `:error` level."
+  def log_error(message), do: do_log(nil, message, :error, :text)
+
+  defp do_log(reporter, message, level, format) do
+    GenServer.cast(
+      reporter || get_reporter_pid(),
+      {:log, %{message: message, level: level, format: format}, DateTime.utc_now()}
+    )
+  end
 
   def register_download(reporter \\ nil, download),
     do: GenServer.cast(reporter || get_reporter_pid(), {:register_download, download})
@@ -60,6 +114,16 @@ defmodule ChoreRunner.Reporter do
 
   defp do_update_counter(reporter, name, value, operation),
     do: GenServer.cast(reporter || get_reporter_pid(), {:update_counter, name, value, operation})
+
+  @doc """
+  Reports progress. `done` is the number of items completed, `total` is the total count.
+  Can be called without an explicit reporter from within a chore.
+  """
+  def set_progress(done, total) when is_integer(done) and is_integer(total),
+    do: GenServer.cast(get_reporter_pid(), {:update_progress, done, total})
+
+  def set_progress(reporter, done, total),
+    do: GenServer.cast(reporter || get_reporter_pid(), {:update_progress, done, total})
 
   def get_chore_state(%Chore{} = chore) do
     GenServer.call(name(chore), :chore_state)
@@ -80,8 +144,10 @@ defmodule ChoreRunner.Reporter do
       Task.Supervisor.async_nolink(ChoreSupervisor, fn ->
         set_up_process_dict(id, reporter_pid, state.pubsub)
 
+        restriction = chore_mod.restriction()
+
         lock_arg =
-          case chore_mod.restriction() do
+          case restriction do
             :none -> :none
             :self -> chore_mod
             :global -> :global
@@ -92,7 +158,8 @@ defmodule ChoreRunner.Reporter do
           result = chore_mod.run(input)
           report_finished(result)
         else
-          report_failed("Failed to acquire lock")
+          message = lock_holder_message(chore_mod, restriction, id)
+          report_failed(message)
         end
       end)
 
@@ -101,55 +168,67 @@ defmodule ChoreRunner.Reporter do
   end
 
   def handle_call(:stop_chore, _from, state) do
-    ChoreSupervisor
-    |> Task.Supervisor.terminate_child(state.chore.task.pid)
-    |> case do
+    case Task.Supervisor.terminate_child(ChoreSupervisor, state.chore.task.pid) do
       :ok ->
+        timestamp = DateTime.utc_now()
+
         new_state =
-          %{state | chore: put_log(state.chore, "Stopping Chore", DateTime.utc_now())}
-          |> fail_chore("Stopped", DateTime.utc_now())
-
-        state.finished_function.(new_state.chore)
-
-        Task.async(fn ->
-          Process.sleep(10)
-          DynamicSupervisor.terminate_child(ChoreRunner.ReporterSupervisor, self())
-        end)
+          state
+          |> put_log_entry(%{
+            message: "Stopping Chore",
+            level: :info,
+            at: timestamp,
+            format: :text
+          })
+          |> do_stop_chore(timestamp)
 
         {:reply, :ok, new_state}
 
       _ ->
         {:reply, :error, state}
     end
-    |> tap(fn {_, status, state} ->
-      emit_telemetry(:stop_chore, %{status: status, state: state})
-    end)
   end
 
   def handle_cast({:chore_started, timestamp}, state) do
-    new_state = put_in(state.chore.started_at, timestamp)
-    emit_telemetry(:start_chore, %{state: new_state})
+    new_state = %{state | chore: %{state.chore | started_at: timestamp, status: :running}}
+    emit_telemetry(:start_chore, %{state: new_state, status: :running})
     broadcast(new_state.pubsub, new_state.chore, :chore_started)
     {:noreply, new_state}
   end
 
   def handle_cast({:chore_finished, timestamp, result}, state) do
-    new_state = %{state | chore: %{state.chore | finished_at: timestamp, result: result}}
-    emit_telemetry(:chore_finished, %{chore: %{state.chore | result: nil}})
-    broadcast(new_state.pubsub, new_state.chore, :chore_finished)
-    state.finished_function.(new_state.chore)
-    {:noreply, new_state}
+    if already_terminal?(state) do
+      {:noreply, state}
+    else
+      new_state = %{
+        state
+        | chore: %{state.chore | finished_at: timestamp, result: result, status: :finished}
+      }
+
+      emit_telemetry(:chore_finished, %{chore: %{state.chore | result: nil}, status: :finished})
+      broadcast(new_state.pubsub, new_state.chore, :chore_finished)
+      state.finished_function.(new_state.chore)
+      {:noreply, new_state}
+    end
   end
 
   def handle_cast({:chore_failed, reason, timestamp}, state) do
-    new_state = fail_chore(state, reason, timestamp)
-    {:noreply, new_state}
+    {:noreply, fail_chore(state, reason, nil, timestamp)}
   end
 
-  def handle_cast({:log, message, timestamp}, state) do
-    %{state | chore: put_log(state.chore, message, timestamp)}
-    |> tap(&emit_telemetry(:log, %{state: &1}))
-    |> then(&{:noreply, &1})
+  def handle_cast(
+        {:log, %{message: message, level: level, format: format}, timestamp},
+        state
+      ) do
+    entry = %{message: message, level: level, at: timestamp, format: format}
+    new_state = put_log_entry(state, entry)
+
+    if state.forward_logs_to_logger do
+      Logger.log(level, message, chore_id: state.chore.id, chore: inspect(state.chore.mod))
+    end
+
+    emit_telemetry(:log, %{state: new_state})
+    {:noreply, new_state}
   end
 
   def handle_cast({:register_download, download}, state) do
@@ -166,18 +245,58 @@ defmodule ChoreRunner.Reporter do
     |> then(&{:noreply, &1})
   end
 
-  defp fail_chore(state, reason, timestamp) do
-    new_state = put_in(state.chore.finished_at, timestamp)
-
-    new_state = %{
-      new_state
-      | chore: put_log(new_state.chore, "Failed with reason: #{reason}", timestamp)
-    }
-
-    emit_telemetry(:chore_failed, %{state: new_state, error_reason: reason})
-    broadcast(new_state.pubsub, new_state.chore, :chore_failed)
-    new_state
+  def handle_cast({:update_progress, done, total}, state) do
+    new_state = %{state | chore: %{state.chore | progress: %{done: done, total: total}}}
+    emit_telemetry(:update_progress, %{state: new_state})
+    broadcast(new_state.pubsub, new_state.chore, :chore_update)
+    {:noreply, new_state}
   end
+
+  # Marks the chore as failed, stores the error struct, appends a log entry, broadcasts,
+  # and calls finished_function. Idempotent: a no-op when the chore is already terminal.
+  defp fail_chore(state, reason, stacktrace, timestamp) do
+    if already_terminal?(state) do
+      state
+    else
+      error = %{reason: reason, stacktrace: stacktrace}
+      human_reason = if is_binary(reason), do: reason, else: inspect(reason)
+
+      new_state = %{
+        state
+        | chore: %{state.chore | finished_at: timestamp, status: :failed, error: error}
+      }
+
+      new_state =
+        put_log_entry(new_state, %{
+          message: "Failed with reason: #{human_reason}",
+          level: :error,
+          at: timestamp,
+          format: :text
+        })
+
+      emit_telemetry(:chore_failed, %{state: new_state, error_reason: reason, status: :failed})
+      broadcast(new_state.pubsub, new_state.chore, :chore_failed)
+      state.finished_function.(new_state.chore)
+      new_state
+    end
+  end
+
+  # Marks the chore as stopped, broadcasts, and calls finished_function.
+  # Idempotent: a no-op when the chore is already terminal.
+  defp do_stop_chore(state, timestamp) do
+    if already_terminal?(state) do
+      state
+    else
+      new_state = %{state | chore: %{state.chore | finished_at: timestamp, status: :stopped}}
+      emit_telemetry(:stop_chore, %{state: new_state, status: :stopped})
+      broadcast(new_state.pubsub, new_state.chore, :chore_failed)
+      state.finished_function.(new_state.chore)
+      new_state
+    end
+  end
+
+  defp already_terminal?(%{chore: %{status: status}}),
+    do: status in [:failed, :finished, :stopped]
 
   def handle_info(:broadcast, %{pubsub: nil} = state), do: {:noreply, state}
 
@@ -197,16 +316,16 @@ defmodule ChoreRunner.Reporter do
     end
   end
 
-  def handle_info({ref, result}, %{chore: %{task: %{ref: ref}}} = state),
+  # Task return value arrives after the chore_finished cast; guard so we don't overwrite
+  # the real result once the chore is already in a terminal state.
+  def handle_info({ref, result}, %{chore: %{task: %{ref: ref}, finished_at: nil}} = state),
     do: {:noreply, put_in(state.chore.result, result)}
 
+  def handle_info({ref, _}, %{chore: %{task: %{ref: ref}}} = state),
+    do: {:noreply, state}
+
   def handle_info({:DOWN, ref, _, _, {error, trace}}, %{chore: %{task: %{ref: ref}}} = state) do
-    {:stop, :normal,
-     fail_chore(
-       state,
-       "Failed due to error:\n#{inspect(error)}\n#{inspect(trace)}",
-       DateTime.utc_now()
-     )}
+    {:stop, :normal, fail_chore(state, error, trace, DateTime.utc_now())}
   end
 
   def handle_info({:DOWN, ref, _, _, _}, %{chore: %{task: %{ref: ref}}} = state),
@@ -220,8 +339,24 @@ defmodule ChoreRunner.Reporter do
   defp do_update_values(original, value, :inc), do: original + value
   defp do_update_values(_original, value, :set), do: value
 
-  defp put_log(%Chore{logs: logs} = chore, log, timestamp),
-    do: %Chore{chore | logs: logs ++ [{log, timestamp}]}
+  defp put_log_entry(%{chore: chore, max_logs: max_logs} = state, entry) do
+    new_logs = chore.logs ++ [entry]
+
+    if length(new_logs) > max_logs do
+      excess = length(new_logs) - max_logs
+
+      %{
+        state
+        | chore: %{
+            chore
+            | logs: Enum.drop(new_logs, excess),
+              dropped_logs: chore.dropped_logs + excess
+          }
+      }
+    else
+      %{state | chore: %{chore | logs: new_logs}}
+    end
+  end
 
   defp set_up_process_dict(chore_id, reporter_pid, pubsub) do
     Process.put(@chore_id_dict_key, chore_id)
@@ -257,6 +392,36 @@ defmodule ChoreRunner.Reporter do
 
   defp name(%Chore{id: id}), do: {:global, {__MODULE__, id}}
 
+  defp lock_holder_message(chore_mod, restriction, this_id) do
+    running = ChoreRunner.list_running_chores()
+
+    holders =
+      case restriction do
+        :self ->
+          Enum.filter(running, fn c -> c.mod == chore_mod && c.id != this_id end)
+
+        :global ->
+          Enum.filter(running, fn c ->
+            c.id != this_id && function_exported?(c.mod, :restriction, 0) &&
+              c.mod.restriction() == :global
+          end)
+      end
+
+    case holders do
+      [] ->
+        "Lock is held by another node"
+
+      [holder | _] ->
+        started_by =
+          Map.get(holder.extra_data, :started_by) || Map.get(holder.extra_data, "started_by")
+
+        msg =
+          "Another run holds the lock: #{inspect(holder.mod)} (id #{holder.id}) started #{holder.started_at}"
+
+        if started_by, do: msg <> " by #{started_by}", else: msg
+    end
+  end
+
   defp broadcast(nil, _, _), do: :noop
 
   defp broadcast(pubsub, chore, key) do
@@ -281,7 +446,8 @@ defmodule ChoreRunner.Reporter do
     :register_download,
     :start_chore,
     :stop_chore,
-    :update_counter
+    :update_counter,
+    :update_progress
   ]
 
   defp emit_telemetry(event, meta, measurements \\ %{})

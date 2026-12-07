@@ -39,10 +39,16 @@ defmodule ChoreRunner.DSL do
           report_failed: 2,
           log: 1,
           log: 2,
+          log: 3,
+          log_debug: 1,
+          log_warning: 1,
+          log_error: 1,
           set_counter: 2,
           set_counter: 3,
           inc_counter: 2,
           inc_counter: 3,
+          set_progress: 2,
+          set_progress: 3,
           get_reporter: 0
         ]
 

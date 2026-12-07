@@ -11,21 +11,30 @@ defmodule ChoreRunner.ChoreCase.TestReporter do
 
   def handle_cast(event, state), do: {:noreply, [event | state]}
 
-  def handle_call({:assert_logged, enum_func}, _, state) do
-    {:reply, Enum.find(state, enum_func), state}
-  end
+  def handle_call({:logs, opts}, _, state) do
+    level_filter = Keyword.get(opts, :level)
 
-  def handle_call(:logs, _, state) do
     logs =
       state
       |> Enum.map(fn
-        {:log, log, _} -> log
-        _ -> nil
+        {:log, %{message: message, level: level}, _} ->
+          if is_nil(level_filter) or level == level_filter, do: message
+
+        _ ->
+          nil
       end)
       |> Enum.filter(& &1)
       |> Enum.join("\n")
 
     {:reply, logs, state}
+  end
+
+  def handle_call(:logs, from, state) do
+    handle_call({:logs, []}, from, state)
+  end
+
+  def handle_call({:assert_logged, enum_func}, _, state) do
+    {:reply, Enum.find(state, enum_func), state}
   end
 
   def handle_call(event, _, state), do: {:reply, :ok, [event | state]}

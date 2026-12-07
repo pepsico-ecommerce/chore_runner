@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Added explicit run status (`:pending | :running | :finished | :failed | :stopped`) and structured error capture (`chore.error`) to `%ChoreRunner.Chore{}`, log levels (`log/2` with `level:` / `format:` opts, `log_debug/1`, `log_warning/1`, `log_error/1`), bounded log buffer (`max_logs` / `dropped_logs`), optional Logger forwarding (`forward_logs_to_logger`), `set_progress/2`, and a named lock-holder message on lock contention. The result handler is now called exactly once on every terminal transition (finished, failed, stopped). ([#TBD](https://github.com/pepsico-ecommerce/chore_runner/pull/TBD))
+
 ## v0.7.1 (2026-10-29)
 
 * Added optional `validate_inputs/1` cross-field validation for live forms and programmatic chore execution.
