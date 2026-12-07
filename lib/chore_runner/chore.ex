@@ -2,37 +2,50 @@ defmodule ChoreRunner.Chore do
   @moduledoc """
   Behaviour and DSL for chores.
   """
-  require ChoreRunner.DSL
   alias ChoreRunner.DSL
   alias ChoreRunner.Input
 
   defstruct extra_data: %{},
+            error: nil,
             finished_at: nil,
             id: nil,
             inputs: %{},
             logs: [],
+            dropped_logs: 0,
             mod: nil,
+            progress: nil,
             reporter: nil,
             result: nil,
             started_at: nil,
+            status: :pending,
             task: nil,
             values: %{},
             downloads: []
 
   defmacro __using__(opts), do: DSL.using(opts)
 
-  @type unix_timestamp :: integer()
+  @type log_entry :: %{
+          message: String.t(),
+          level: :debug | :info | :warning | :error,
+          at: DateTime.t(),
+          format: :text | :markdown
+        }
+
   @type t :: %__MODULE__{
+          error: nil | %{reason: term(), stacktrace: list() | nil},
           extra_data: map(),
-          finished_at: DateTime.t(),
-          id: String.t(),
+          finished_at: DateTime.t() | nil,
+          id: String.t() | nil,
           inputs: map(),
-          logs: [{unix_timestamp, String.t()}],
-          mod: module(),
-          reporter: pid(),
+          logs: [log_entry()],
+          dropped_logs: non_neg_integer(),
+          mod: module() | nil,
+          progress: nil | %{done: non_neg_integer(), total: pos_integer()},
+          reporter: pid() | nil,
           result: any(),
-          started_at: DateTime.t(),
-          task: Task.t(),
+          started_at: DateTime.t() | nil,
+          status: :pending | :running | :finished | :failed | :stopped,
+          task: Task.t() | nil,
           values: %{atom() => number()},
           downloads: [ChoreRunner.Downloads.StorageService.file()]
         }
