@@ -9,8 +9,8 @@ defmodule ChoreRunnerUI.ChoreView do
 
   defp styles, do: @styles
 
-  defp first_log([{log, ts} | _]) do
-    "[#{ts}] #{log}"
+  defp first_log([%{message: message, at: at} | _]) do
+    "[#{at}] #{message}"
   end
 
   defp first_log(_), do: ""
